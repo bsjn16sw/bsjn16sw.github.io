@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <title>피톤치드 포레스트 런 (Phytoncide Forest Run)</title>
+    <style>
+        body {
+            margin: 0; padding: 0;
+            background-color: #1e272c;
+            display: flex; flex-direction: column;
+            justify-content: center; align-items: center;
+            height: 100vh; font-family: 'Malgun Gothic', sans-serif;
+            color: white; overflow: hidden;
+        }
+        #gameContainer {
+            position: relative;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+            border-radius: 8px; overflow: hidden;
+        }
+        canvas { display: block; background-color: #e8f5e9; }
+        
+        /* 새 게임 시작 UI 오버레이 */
+        #overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.75);
+            display: none; flex-direction: column;
+            justify-content: center; align-items: center;
+            z-index: 10; text-align: center;
+        }
+        #overlay h1 { color: #f1c40f; font-size: 40px; margin: 0 0 15px 0; }
+        #overlay p { font-size: 20px; margin: 0 0 30px 0; line-height: 1.5; }
+        #restartBtn {
+            padding: 15px 30px; font-size: 18px; font-weight: bold;
+            color: #fff; background: #27ae60;
+            border: none; border-radius: 8px; cursor: pointer;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3); transition: all 0.2s;
+        }
+        #restartBtn:hover { background: #2ecc71; transform: translateY(-2px); }
+        #restartBtn:active { transform: translateY(0); }
+
+        #instructions {
+            margin-top: 15px; font-size: 14px; text-align: center;
+            background: rgba(255,255,255,0.1); padding: 10px 20px;
+            border-radius: 20px; line-height: 1.6;
+        }
+        .key {
+            background: #f1c40f; color: #000; padding: 2px 6px;
+            border-radius: 4px; font-weight: bold;
+        }
+    </style>
+</head>
+<body>
+
+<div id="gameContainer">
+    <canvas id="gameCanvas" width="900" height="480"></canvas>
+    
+    <div id="overlay">
+        <h1 id="overlayTitle">결과</h1>
+        <p id="overlayDesc">점수</p>
+        <button id="restartBtn">새 게임 시작</button>
+    </div>
+</div>
+
+<div id="instructions">
+    🌲 <b>플레이 방법 (수동 조작 & 협동)</b> 🌲<br>
+    <b>큰 다람쥐(P1):</b> <span class="key">A</span> <span class="key">D</span> (이동) | <span class="key">W</span> (점프)<br>
+    <b>하얀 새(P2):</b> <span class="key">◀</span> <span class="key">▶</span> (이동) | <span class="key">▲</span> (점프)<br>
+    <b>합체:</b> 밑 점프 = <span style="color: #ff7675; font-weight:bold;">슈퍼 점프</span> / 위 점프 = <span style="color:#74b9ff; font-weight:bold;">분리</span> / <span class="key">F</span> 공격<br>
+    <span style="color: #f39c12;">※ <b>목표:</b> 1분 30초 동안 숲을 헤쳐 나가면 <b>황금 깃발(골인)</b>이 나타납니다!</span>
+</div>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const overlay = document.getElementById('overlay');
+    const overlayTitle = document.getElementById('overlayTitle');
+    const overlayDesc = document.getElementById('overlayDesc');
+    const restartBtn = document.getElementById('restartBtn');
+
+    const GRAVITY = 0.55;
+    let score, lives, timeLeft, isCombined, topPlayer, bottomPlayer;
+    let gameOver, gameClear, gameFrame, distanceTraveled;
+    let nextPlatformDist, nextObstacleDist, nextAcornDist, goalSpawned;
+    let timerInterval, animationId;
+
+    const keys = {};
+    window.addEventListener('keydown', e => keys[e.code] = true);
+    window.addEventListener('keyup', e => keys[e.code] = false);
+
+    restartBtn.addEventListener('click', initGame);
+
+    function startTimer() {
+        clearInterval(timerInterval);
+        timerInterval = setInterval(() => {
+            if (!gameOver && !gameClear) {
+                timeLeft--;
+                if (timeLeft <= 0 && !gameClear) {
+                    endGame(false, '시간 초과! (GAME OVER)', '제한 시간 2분이 모두 지나갔습니다.');
+                }
+            }
+        }, 1000);
+    }
+
+    class Dust {
+        constructor(x, y, dx) {
+            this.x = x; this.y = y;
+            this.size = Math.random() * 4 + 2;
+            this.speedX = (Math.random() * 2 - 1) - (dx * 0.2);
+            this.speedY = Math.random() * -1;
+            this.life = 20;
+        }
+        update(scrollSpeed) { this.x += this.speedX - scrollSpeed; this.y += this.speedY; this.life--; this.size *= 0.9; }
+        draw() {
+            ctx.fillStyle = `rgba(200, 200, 200, ${this.life / 20})`;
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2); ctx.fill();
+        }
+    }
+    let dustParticles = [];
+
+    class Player {
+        constructor(x, y, w, h, renderType, leftKey, rightKey, jumpKey, name) {
+            this.x = x; this.y = y; this.w = w; this.h = h;
+            this.renderType = renderType; this.leftKey = leftKey; this.rightKey = rightKey; this.jumpKey = jumpKey;
+            this.name = name; this.dx = 0; this.dy = 0;
+            this.isGrounded = false; this.jumpPower = -12.5; this.superJumpPower = -17.5; this.speed = 5;
+            this.lastDir = 1;
+        }
+        draw() {
+            ctx.save(); ctx.translate(this.x, this.y);
+            if (this.dx !== 0) this.lastDir = this.dx > 0 ? 1 : -1;
+            
+            let bounce = this.isGrounded ? Math.abs(Math.sin(gameFrame * 0.3)) * (Math.abs(this.dx) > 0 ? 4 : 1) : 0;
+            ctx.translate(0, -bounce);
+
+            if (this.renderType === 'squirrel') {
+                ctx.fillStyle = '#D2B48C'; ctx.beginPath(); ctx.roundRect(0, 0, this.w, this.h, 15); ctx.fill();
+                ctx.fillStyle = '#8B4513';
+                ctx.fillRect(this.w/2 - 12, 8, 5, this.h - 16); ctx.fillRect(this.w/2 - 2, 8, 5, this.h - 16); ctx.fillRect(this.w/2 + 8, 8, 5, this.h - 16);
+                ctx.fillStyle = '#A0522D';
+                let legSwing = this.isGrounded && Math.abs(this.dx) > 0 ? Math.sin(gameFrame * 0.5) * 10 : 0;
+                ctx.fillRect(10 + legSwing, this.h - 6, 6, 12); ctx.fillRect(30 - legSwing, this.h - 6, 6, 12);
+                let eyeX = this.lastDir === -1 ? 12 : (this.w - 12);
+                ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(eyeX, 15, 6, 0, Math.PI*2); ctx.fill();
+                ctx.fillStyle = '#000000'; let pupilX = this.lastDir === -1 ? 10 : (this.w - 10);
+                ctx.beginPath(); ctx.arc(pupilX, 15, 3, 0, Math.PI*2); ctx.fill();
+            } else if (this.renderType === 'bird') {
+                ctx.fillStyle = '#FFFFFF'; ctx.beginPath(); ctx.arc(this.w/2, this.h/2 + 4, this.w/2, 0, Math.PI*2); ctx.fill();
+                ctx.fillStyle = '#ECF0F1';
+                let wingFlap = !this.isGrounded ? Math.sin(gameFrame * 0.8) * 5 : 0;
+                ctx.beginPath(); ctx.ellipse(this.w/2, this.h/2 + 4 + wingFlap, 12, 6, 0, 0, Math.PI*2); ctx.fill();
+                ctx.fillStyle = '#000000'; ctx.beginPath();
+                if (this.lastDir === -1) { ctx.moveTo(4, this.h/2 + 2); ctx.lineTo(-6, this.h/2 + 6); ctx.lineTo(4, this.h/2 + 10); } 
+                else { ctx.moveTo(this.w-4, this.h/2 + 2); ctx.lineTo(this.w+6, this.h/2 + 6); ctx.lineTo(this.w-4, this.h/2 + 10); }
+                ctx.fill();
+                let eyeX = this.lastDir === -1 ? 10 : (this.w - 10);
+                ctx.beginPath(); ctx.arc(eyeX, this.h/2 - 2, 2.5, 0, Math.PI*2); ctx.fill();
+            }
+            ctx.restore();
+        }
+    }
+
+    let p1, p2;
+    let platforms = [], acorns = [], obstacles = [], bullets = [];
+    let bgFar = 0, bgMid = 0;
+
+    class Platform {
+        constructor(x, y, w, h) { this.x = x; this.y = y; this.w = w; this.h = h; }
+        update(scrollSpeed) { this.x -= scrollSpeed; }
+        draw() {
+            ctx.fillStyle = '#8e5d32'; ctx.fillRect(this.x, this.y, this.w, this.h);
+            ctx.fillStyle = '#27ae60'; ctx.fillRect(this.x, this.y, this.w, 6);
+        }
+    }
+
+    class Acorn {
+        constructor(x, y) { this.x = x; this.y = y; this.w = 16; this.h = 20; this.collected = false; }
+        update(scrollSpeed) { this.x -= scrollSpeed; }
+        draw() {
+            ctx.fillStyle = '#d35400'; ctx.beginPath(); ctx.ellipse(this.x+8, this.y+12, 8, 8, 0, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle = '#a0522d'; ctx.beginPath(); ctx.arc(this.x+8, this.y+6, 9, Math.PI, 0, false); ctx.fill();
+        }
+    }
+
+    class Obstacle {
+        constructor(x, y, w, h, type) { 
+            this.x = x; this.y = y; this.w = w; this.h = h; this.type = type; 
+            this.hp = type === 'box' ? 1 : (type === 'kangaroo' ? 3 : 999); 
+            this.maxHp = this.hp;
+        }
+        update(scrollSpeed) { this.x -= scrollSpeed; }
+        draw() {
+            if (this.type === 'goal') {
+                // 황금 깃발 (골인 지점)
+                ctx.fillStyle = '#bdc3c7'; ctx.fillRect(this.x, this.y, 8, this.h); // 깃대
+                ctx.fillStyle = '#f1c40f'; // 황금 깃발
+                ctx.beginPath(); ctx.moveTo(this.x + 8, this.y); ctx.lineTo(this.x + 60, this.y + 25); ctx.lineTo(this.x + 8, this.y + 50); ctx.fill();
+                // 빛나는 효과
+                ctx.fillStyle = '#fff'; ctx.globalAlpha = Math.abs(Math.sin(gameFrame * 0.1));
+                ctx.beginPath(); ctx.arc(this.x + 25, this.y + 25, 10, 0, Math.PI*2); ctx.fill();
+                ctx.globalAlpha = 1.0;
+                ctx.fillStyle = '#f1c40f'; ctx.font = 'bold 16px Arial'; ctx.fillText("GOAL!", this.x - 15, this.y - 10);
+            }
+            else if (this.type === 'giantWall') {
+                let grad = ctx.createLinearGradient(this.x, this.y, this.x+this.w, this.y);
+                grad.addColorStop(0, '#7f8c8d'); grad.addColorStop(1, '#bdc3c7');
+                ctx.fillStyle = grad; ctx.fillRect(this.x, this.y, this.w, this.h);
+                ctx.strokeStyle = '#2c3e50'; ctx.lineWidth = 2; ctx.strokeRect(this.x, this.y, this.w, this.h);
+            } else if (this.type === 'splitWall') {
+                ctx.fillStyle = '#34495e'; ctx.fillRect(this.x, this.y, this.w, this.h);
+                ctx.strokeStyle = '#f1c40f'; ctx.lineWidth = 4;
+                ctx.setLineDash([10, 10]); ctx.strokeRect(this.x, this.y, this.w, this.h); ctx.setLineDash([]);
+            } else if (this.type === 'penaltyCeiling') {
+                ctx.fillStyle = '#c0392b'; ctx.fillRect(this.x, this.y, this.w, this.h);
+                ctx.strokeStyle = '#000'; ctx.lineWidth = 4;
+                for(let i=0; i<this.h; i+=15) { ctx.beginPath(); ctx.moveTo(this.x, this.y + i); ctx.lineTo(this.x + this.w, this.y + i + 10); ctx.stroke(); }
+                ctx.fillStyle = '#fff'; ctx.font = 'bold 12px Arial'; ctx.textAlign = 'center'; ctx.fillText("합체 금지!", this.x + this.w/2, this.y + this.h - 10);
+            } else if (this.type === 'kangaroo') {
+                ctx.save(); ctx.translate(this.x, this.y);
+                ctx.fillStyle = '#C19A6B'; ctx.beginPath(); ctx.roundRect(0, 0, this.w, this.h, 15); ctx.fill();
+                ctx.fillStyle = '#E6C280'; ctx.beginPath(); ctx.roundRect(10, 30, 30, 30, 10); ctx.fill();
+                ctx.fillStyle = '#C19A6B'; ctx.fillRect(5, -15, 10, 20); ctx.fillRect(35, -15, 10, 20);
+                ctx.fillStyle = '#000'; ctx.fillRect(12, 10, 6, 6); ctx.fillRect(32, 10, 6, 6);
+                ctx.fillStyle = '#e74c3c'; ctx.fillRect(0, -25, this.w, 6);
+                ctx.fillStyle = '#2ecc71'; ctx.fillRect(0, -25, this.w * (this.hp/this.maxHp), 6);
+                ctx.restore();
+            } else { 
+                ctx.fillStyle = '#e67e22'; ctx.fillRect(this.x, this.y, this.w, this.h);
+                ctx.strokeStyle = '#d35400'; ctx.strokeRect(this.x, this.y, this.w, this.h);
+                ctx.beginPath(); ctx.moveTo(this.x, this.y); ctx.lineTo(this.x+this.w, this.y+this.h);
+                ctx.moveTo(this.x+this.w, this.y); ctx.lineTo(this.x, this.y+this.h); ctx.stroke();
+            }
+        }
+    }
+
+    class Bullet {
+        constructor(x, y, dirX) { this.x = x; this.y = y; this.r = 6; this.speed = dirX < 0 ? -12 : 12; }
+        update(scrollSpeed) { this.x += this.speed - scrollSpeed; }
+        draw() { ctx.fillStyle = '#f39c12'; ctx.beginPath(); ctx.arc(this.x, this.y, this.r, 0, Math.PI*2); ctx.fill(); }
+    }
+
+    function handlePlatformCollision(player, plat) {
+        if (player.dy >= 0 && player.x + player.w > plat.x && player.x < plat.x + plat.w &&
+            player.y + player.h <= plat.y + 10 && player.y + player.h + player.dy >= plat.y) {
+            player.y = plat.y - player.h; player.dy = 0; player.isGrounded = true; return true;
+        }
+        return false;
+    }
+
+    function isColliding(rect1, rect2) {
+        return rect1.x < rect2.x + rect2.w && rect1.x + rect1.w > rect2.x &&
+               rect1.y < rect2.y + rect2.h && rect1.y + rect1.h > rect2.y;
+    }
+
+    function drawBackground(scrollSpeed) {
+        let skyGrad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+        skyGrad.addColorStop(0, '#a3e4d7'); skyGrad.addColorStop(1, '#e8f5e9');
+        ctx.fillStyle = skyGrad; ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        bgFar -= scrollSpeed * 0.15; if (bgFar <= -300) bgFar %= 250;
+        ctx.fillStyle = '#a2d9ce';
+        for (let i = -1; i < 6; i++) { let cx = bgFar + i*250; ctx.beginPath(); ctx.moveTo(cx, 410); ctx.lineTo(cx+80, 180); ctx.lineTo(cx+160, 410); ctx.fill(); }
+
+        bgMid -= scrollSpeed * 0.4; if (bgMid <= -400) bgMid %= 320;
+        ctx.fillStyle = '#45b39d';
+        for (let i = -1; i < 5; i++) { let cx = bgMid + i*320; ctx.beginPath(); ctx.moveTo(cx, 410); ctx.lineTo(cx+100, 120); ctx.lineTo(cx+200, 410); ctx.fill(); }
+
+        ctx.fillStyle = '#1e8449'; ctx.fillRect(0, 410, canvas.width, canvas.height - 410);
+        ctx.fillStyle = '#145a32'; ctx.fillRect(0, 425, canvas.width, canvas.height - 425);
+    }
+
+    function endGame(isClear, title, desc) {
+        if (isClear) gameClear = true;
+        else gameOver = true;
+        
+        cancelAnimationFrame(animationId);
+        
+        overlayTitle.innerHTML = title;
+        overlayTitle.style.color = isClear ? '#f1c40f' : '#e74c3c';
+        overlayDesc.innerHTML = desc.replace(/\n/g, '<br>');
+        overlay.style.display = 'flex';
+    }
+
+    function initGame() {
+        score = 0; lives = 3; timeLeft = 120;
+        isCombined = false; topPlayer = null; bottomPlayer = null;
+        gameOver = false; gameClear = false; gameFrame = 0; distanceTraveled = 0;
+        nextPlatformDist = 200; nextObstacleDist = 400; nextAcornDist = 300; goalSpawned = false;
+        
+        platforms = []; acorns = []; obstacles = []; bullets = []; dustParticles = [];
+        p1 = new Player(100, 350, 48, 48, 'squirrel', 'KeyA', 'KeyD', 'KeyW', 'Squirry'); 
+        p2 = new Player(200, 350, 32, 32, 'bird', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'Birdie');
+        
+        overlay.style.display = 'none';
+        startTimer();
+        animate();
+    }
+
+    function animate() {
+        if (gameOver || gameClear) return;
+        
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        gameFrame++;
+
+        p1.dx = 0; p2.dx = 0;
+        
+        if (!isCombined) {
+            if (keys[p1.leftKey]) p1.dx = -p1.speed;
+            if (keys[p1.rightKey]) p1.dx = p1.speed;
+            if (keys[p1.jumpKey] && p1.isGrounded) { p1.dy = p1.jumpPower; p1.isGrounded = false; }
+
+            if (keys[p2.leftKey]) p2.dx = -p2.speed;
+            if (keys[p2.rightKey]) p2.dx = p2.speed;
+            if (keys[p2.jumpKey] && p2.isGrounded) { p2.dy = p2.jumpPower; p2.isGrounded = false; }
+        } else {
+            if (keys[bottomPlayer.leftKey] || keys[topPlayer.leftKey]) bottomPlayer.dx = -bottomPlayer.speed;
+            if (keys[bottomPlayer.rightKey] || keys[topPlayer.rightKey]) bottomPlayer.dx = bottomPlayer.speed;
+            
+            if (keys[bottomPlayer.jumpKey] && bottomPlayer.isGrounded) { bottomPlayer.dy = bottomPlayer.superJumpPower; bottomPlayer.isGrounded = false; }
+            if (keys[topPlayer.jumpKey]) {
+                topPlayer.dy = topPlayer.jumpPower; topPlayer.isGrounded = false;
+                isCombined = false; topPlayer = null; bottomPlayer = null;
+            }
+        }
+
+        p1.dy += GRAVITY; p1.y += p1.dy; p1.x += p1.dx;
+        p2.dy += GRAVITY; p2.y += p2.dy; p2.x += p2.dx;
+
+        p1.isGrounded = false; p2.isGrounded = false;
+        if (p1.y + p1.h >= 410) { p1.y = 410 - p1.h; p1.dy = 0; p1.isGrounded = true; }
+        if (p2.y + p2.h >= 410) { p2.y = 410 - p2.h; p2.dy = 0; p2.isGrounded = true; }
+
+        platforms.forEach(plat => { handlePlatformCollision(p1, plat); handlePlatformCollision(p2, plat); });
+
+        if (!isCombined) {
+            if (p2.dy > 0 && Math.abs(p1.x - p2.x) < 30 && p2.y + p2.h <= p1.y + 15 && p2.y + p2.h + p2.dy >= p1.y) {
+                isCombined = true; topPlayer = p2; bottomPlayer = p1; p2.y = p1.y - p2.h; p2.dy = 0; p2.isGrounded = true;
+            }
+            else if (p1.dy > 0 && Math.abs(p1.x - p2.x) < 30 && p1.y + p1.h <= p2.y + 15 && p1.y + p1.h + p1.dy >= p2.y) {
+                isCombined = true; topPlayer = p1; bottomPlayer = p2; p1.y = p2.y - p1.h; p1.dy = 0; p1.isGrounded = true;
+            }
+        }
+
+        if (isCombined) {
+            topPlayer.x = bottomPlayer.x + (bottomPlayer.w/2 - topPlayer.w/2); topPlayer.y = bottomPlayer.y - topPlayer.h;
+            topPlayer.dy = 0; topPlayer.isGrounded = bottomPlayer.isGrounded; topPlayer.dx = bottomPlayer.dx;
+        }
+
+        if (p1.x < 0) p1.x = 0;
+        if (p2.x < 0) p2.x = 0;
+
+        let maxRight = Math.max(p1.x, p2.x);
+        let scrollSpeed = 0;
+        if (maxRight > 400) { scrollSpeed = maxRight - 400; p1.x -= scrollSpeed; p2.x -= scrollSpeed; }
+        distanceTraveled += scrollSpeed;
+
+        drawBackground(scrollSpeed);
+
+        // --- 골인 지점 스폰 (1분 30초 경과 시, 즉 timeLeft <= 30 일때 단 한번 스폰) ---
+        if (timeLeft <= 30 && !goalSpawned) {
+            // 화면 오른쪽 밖 적당한 위치에 목표 깃발 배치
+            obstacles.push(new Obstacle(canvas.width + 100, 200, 10, 210, 'goal'));
+            goalSpawned = true;
+        }
+
+        if (!goalSpawned) {
+            if (distanceTraveled > nextPlatformDist) {
+                platforms.push(new Platform(canvas.width + 50, Math.random() > 0.5 ? 280 : 200, Math.random() > 0.5 ? 220 : 110, 18));
+                nextPlatformDist += 250 + Math.random() * 200;
+            }
+            if (distanceTraveled > nextAcornDist) {
+                acorns.push(new Acorn(canvas.width + 50, 360)); nextAcornDist += 200 + Math.random() * 150;
+            }
+            if (distanceTraveled > nextObstacleDist) {
+                let r = Math.random();
+                if (r < 0.25) { obstacles.push(new Obstacle(canvas.width + 50, 250, 45, 160, 'giantWall')); nextObstacleDist += 400; } 
+                else if (r < 0.5) { obstacles.push(new Obstacle(canvas.width + 50, 330, 50, 80, 'kangaroo')); nextObstacleDist += 500; } 
+                else if (r < 0.75) { obstacles.push(new Obstacle(canvas.width + 50, 370, 40, 40, 'box')); nextObstacleDist += 400; } 
+                else {
+                    let wallX = canvas.width + 100;
+                    platforms.push(new Platform(wallX - 180, 320, 80, 18)); platforms.push(new Platform(wallX - 80, 230, 80, 18)); platforms.push(new Platform(wallX + 10, 150, 120, 18));
+                    obstacles.push(new Obstacle(wallX + 50, 168, 40, 202, 'splitWall'));
+                    obstacles.push(new Obstacle(wallX + 50, 0, 40, 90, 'penaltyCeiling'));
+                    nextObstacleDist += 600;
+                }
+            }
+        }
+
+        if (isCombined && keys['KeyF'] && gameFrame % 15 === 0) {
+            let shootDir = topPlayer.lastDir; let startX = shootDir > 0 ? topPlayer.x + topPlayer.w : topPlayer.x - 10;
+            bullets.push(new Bullet(startX, topPlayer.y + 16, shootDir));
+        }
+
+        if (p1.isGrounded && Math.abs(p1.dx) > 0 && gameFrame % 5 === 0) dustParticles.push(new Dust(p1.x + p1.w/2, p1.y + p1.h, p1.dx));
+        if (p2.isGrounded && Math.abs(p2.dx) > 0 && gameFrame % 5 === 0 && !isCombined) dustParticles.push(new Dust(p2.x + p2.w/2, p2.y + p2.h, p2.dx));
+
+        platforms.forEach((plat, i) => { plat.update(scrollSpeed); plat.draw(); if (plat.x + plat.w < 0) platforms.splice(i, 1); });
+        
+        acorns.forEach((acorn, i) => {
+            acorn.update(scrollSpeed); acorn.draw();
+            if (!acorn.collected && (isColliding(p1, acorn) || isColliding(p2, acorn))) {
+                acorn.collected = true; score += 100; acorns.splice(i, 1);
+            }
+            if (acorn.x + acorn.w < 0) acorns.splice(i, 1);
+        });
+
+        bullets.forEach((b, bi) => {
+            b.update(scrollSpeed); b.draw(); if (b.x > canvas.width || b.x < 0) bullets.splice(bi, 1);
+            obstacles.forEach((obs, oi) => {
+                if (obs.type !== 'penaltyCeiling' && obs.type !== 'splitWall' && obs.type !== 'goal' && b.x + b.r > obs.x && b.x - b.r < obs.x + obs.w && b.y + b.r > obs.y && b.y - b.r < obs.y + obs.h) {
+                    bullets.splice(bi, 1);
+                    if (obs.type === 'box' || obs.type === 'kangaroo') { 
+                        obs.hp--; if (obs.hp <= 0) { score += (obs.type === 'kangaroo' ? 500 : 200); obstacles.splice(oi, 1); } 
+                    }
+                }
+            });
+        });
+
+        obstacles.forEach((obs, i) => {
+            obs.update(scrollSpeed); obs.draw();
+            let hitP1 = isColliding(p1, obs); let hitP2 = isColliding(p2, obs);
+
+            if (hitP1 || hitP2) {
+                // 골인 지점 도달 시
+                if (obs.type === 'goal') {
+                    let timeBonus = timeLeft * 10;
+                    score += timeBonus;
+                    endGame(true, '🌳 숲속 탈출 성공! 🌳', `최종 점수: ${score}점\n(남은 시간 보너스 +${timeBonus}점)`);
+                    return;
+                }
+                else if (obs.type === 'splitWall') {
+                    if (hitP1) { p1.x = obs.x - p1.w; p1.dx = 0; }
+                    if (hitP2) { p2.x = obs.x - p2.w; p2.dx = 0; }
+                } 
+                else {
+                    lives--; obstacles.splice(i, 1);
+                    if (lives <= 0) { endGame(false, 'GAME OVER', '생명력을 모두 잃었습니다.'); return; }
+                    
+                    if(isCombined) {
+                        isCombined = false; topPlayer.dy = -5; topPlayer.dx = -5; bottomPlayer.dx = -5; topPlayer = null; bottomPlayer = null;
+                    } else {
+                        if(hitP1) { p1.dy = -5; p1.dx = -5; }
+                        if(hitP2) { p2.dy = -5; p2.dx = -5; }
+                    }
+                }
+            }
+            if (obs.x + obs.w < 0) obstacles.splice(i, 1);
+        });
+
+        dustParticles.forEach((dust, i) => { dust.update(scrollSpeed); dust.draw(); if (dust.life <= 0) dustParticles.splice(i, 1); });
+
+        if (isCombined) { bottomPlayer.draw(); topPlayer.draw(); } else { p1.draw(); p2.draw(); }
+
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.6)'; ctx.fillRect(0, 0, canvas.width, 50);
+        ctx.fillStyle = '#ffffff'; ctx.font = 'bold 16px Arial'; ctx.textAlign = 'left';
+        ctx.fillText(`⏱️ 남은 시간: ${timeLeft}초`, 20, 31); ctx.fillText(`⭐ SCORE: ${score}`, 200, 31);
+        ctx.fillText(`❤️ LIVES: `, 400, 31);
+        for(let i=0; i<3; i++) { ctx.fillStyle = i < lives ? '#e74c3c' : '#7f8c8d'; ctx.fillText('♥', 480 + (i * 20), 31); }
+        ctx.fillStyle = isCombined ? '#2ecc71' : '#e74c3c'; ctx.fillRect(740, 12, 140, 26);
+        ctx.fillStyle = '#ffffff'; ctx.font = 'bold 13px Arial'; ctx.textAlign = 'center';
+        ctx.fillText(isCombined ? "합체 (초강력 점프 & 샷)" : "분리 (협동 통로 통과)", 810, 29);
+
+        animationId = requestAnimationFrame(animate);
+    }
+
+    // 처음 로드 시 게임 시작
+    initGame();
+</script>
+
+</body>
+</html>
